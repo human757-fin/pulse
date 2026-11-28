@@ -34,9 +34,9 @@ Email verification and optional email-code or authenticator-app two-factor authe
 
 ## Share from Umbra Clips
 
-In **Umbra Clips**, open **Settings → Umbra → Sign in with Umbra** and approve the friend DM, group DM, or text channel where you want clips delivered. You can also copy the recorder’s connection code into **Umbra → Settings → Sign-in security** on the device that holds your encryption key. This settings section also lets you disconnect an Umbra Clips device.
+In **Umbra Clips**, open **Settings → Umbra → Sign in with Umbra**. Enable **Trust all chats** to choose clips from any eligible Umbra chat, then select the default chat for automatic replay saves. You can also connect to a single chat. Copy the recorder’s connection code into **Umbra → Settings → Sign-in security** to approve it from the device that holds your encryption key. This settings section also lets you disconnect an Umbra Clips device.
 
-Choose **Send from Umbra Clips** in the linked chat to pick a recent clip from your capture PC. The picker lists clip names and sizes. Umbra Clips uploads the selected file as an encrypted attachment. Enable automatic sharing in Umbra Clips to send subsequent short and long replay saves.
+Choose **Send from Umbra Clips** in a chat to pick a recent clip from your capture PC. The picker lists clip names and sizes. Umbra Clips uploads the selected file as an encrypted attachment. Enable automatic sharing in Umbra Clips to send subsequent short and long replay saves to the default chat. Reconnect older single-chat links to grant access to all chats.
 
 The chat app was previously called Pulse and appears as **Umbra Chat** in Windows. Update the server and web build together and use the matching desktop client for pairing and clip playback. Existing accounts and messages use the same data folder. If you have an older Pulse NSIS install, remove its Windows app entry before installing Umbra Chat. Leave any app-data removal option unchecked.
 

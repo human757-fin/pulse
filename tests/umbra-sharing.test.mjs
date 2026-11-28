@@ -31,7 +31,7 @@ async function envelopeKey(source, peer, peerId, ownId, nonce) {
   return subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt, info: encode(`pulse-umbra-clip-message-v1:${nonce}`) }, material, { name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']);
 }
 
-test('Umbra pairing scopes encrypted clips and picker commands to one chat, with idempotent delivery and revocation', { timeout: 15000 }, async () => {
+test('Umbra pairing enforces single-chat and all-chat permissions, with encrypted delivery and revocation', { timeout: 15000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), 'pulse-umbra-test-'));
   let child;
   try {
@@ -70,6 +70,7 @@ test('Umbra pairing scopes encrypted clips and picker commands to one chat, with
     const sealed = await seal(pairingKey, pairingContext, encode(JSON.stringify(attachmentKeys)));
     const consent = { kind: target.kind, targetId: target.id, members: target.members, linkNonce, sealed };
     assert.equal((await call(pairing, 'stranger', 'POST', consent)).status, 409);
+    assert.equal((await call(pairing, 'author', 'POST', { ...consent, allChats: true })).status, 409);
     assert.equal((await call(pairing, 'author', 'POST', consent)).status, 201);
     const grant = await (await call(`${pairing}/claim`, proof)).json();
     assert.deepEqual(JSON.parse(await open(pairingKey, pairingContext, grant.sealed)), attachmentKeys);
@@ -118,6 +119,51 @@ test('Umbra pairing scopes encrypted clips and picker commands to one chat, with
     assert.deepEqual(Buffer.from(await subtle.decrypt({ name: 'AES-GCM', iv: chunkIv, additionalData: chunkAAD }, clipKey, downloaded)), original);
     assert.equal((await call(`/umbra/links/${grant.linkId}`, 'author', 'DELETE')).status, 200);
     assert.equal((await call(clip, grant.token)).status, 401);
+
+    const allProof = hex(32), allNonce = hex(16);
+    const { id: allPairing } = await (await call('/umbra/pairings', '', 'POST', { proofHash: createHash('sha256').update(allProof).digest('hex'), supportsAllChats: true })).json();
+    const allPairingPath = `/umbra/pairings/${allPairing}`;
+    assert.equal((await (await call(allPairingPath, 'author')).json()).supportsAllChats, true);
+    const allKeys = new Map(await Promise.all(target.members.map(async ({ id }) => [id, await envelopeKey(identities.get(author), identities.get(id), id, author, allNonce)])));
+    const allSealed = await seal(pairingKey, `pulse-umbra-pairing-v1:${allPairing}:${allNonce}:${author}:${recipient}`, encode(JSON.stringify(Object.fromEntries(await Promise.all([...allKeys].map(async ([id, key]) => [id, b64(await subtle.exportKey('raw', key))]))))));
+    assert.equal((await call(allPairingPath, 'author', 'POST', { ...consent, linkNonce: allNonce, sealed: allSealed, allChats: true })).status, 201);
+    const allGrant = await (await call(`${allPairingPath}/claim`, allProof)).json();
+    assert.equal(allGrant.allChats, true);
+    assert.equal(allGrant.targetId, recipient);
+    assert.deepEqual((await (await call(`/umbra/pickers?target=${groupId}`, 'author')).json()).links, []);
+    assert.deepEqual((await (await call(`/umbra/pickers?target=${groupId}&manual=1`, 'stranger')).json()).links, []);
+    const { links: [picker], target: groupTarget } = await (await call(`/umbra/pickers?target=${groupId}&manual=1`, 'author')).json();
+    assert.equal(picker.id, allGrant.linkId);
+    assert.equal(groupTarget.id, groupId);
+
+    const allRequest = hex(16), allMailbox = `/umbra/links/${allGrant.linkId}/requests/${allRequest}`;
+    const allContext = `pulse-umbra-library-v1:${allGrant.linkId}:${allRequest}:request`;
+    const groupKeys = Object.fromEntries(await Promise.all([...allKeys].map(async ([id, key]) => [id, b64(await subtle.exportKey('raw', key))])));
+    const groupCommand = await seal(allKeys.get(author), allContext, encode(JSON.stringify({ action: 'send', name: 'group.mp4', destination: { id: groupId, fingerprint: groupTarget.fingerprint, keys: groupKeys } })));
+    assert.equal((await call(allMailbox, 'author', 'POST', { targetId: stranger, command: groupCommand })).status, 409);
+    assert.equal((await call(allMailbox, 'author', 'POST', { targetId: groupId, command: groupCommand })).status, 201);
+    const { commands: [groupPacket] } = await (await call('/umbra/library', allGrant.token)).json();
+    assert.equal(JSON.parse(await open(allKeys.get(author), allContext, groupPacket.command)).destination.id, groupId);
+
+    const groupFileId = hex(16), groupJob = `/umbra/clips/${allRequest}`;
+    const groupPrefix = randomBytes(8);
+    const groupUpload = { id: groupFileId, size: original.length, ivPrefix: b64(groupPrefix), targetId: groupId, targetFingerprint: groupTarget.fingerprint };
+    assert.equal((await call(groupJob, allGrant.token, 'POST', { ...groupUpload, targetFingerprint: hex(32) })).status, 409);
+    assert.equal((await call(groupJob, allGrant.token, 'POST', groupUpload)).status, 201);
+    const groupChunk = Buffer.from(await subtle.encrypt({ name: 'AES-GCM', iv: Buffer.concat([groupPrefix, Buffer.alloc(4)]), additionalData: encode(`pulse-group-file-v1:umbra:${groupFileId}:0`) }, clipKey, original));
+    assert.equal((await call(`/umbra/clips/${groupFileId}/0`, allGrant.token, 'PUT', groupChunk)).status, 201);
+    const groupMetadata = metadata.replace(id, groupFileId).replace(b64(prefix), b64(groupPrefix));
+    const groupEnvelopes = Object.fromEntries(await Promise.all([...allKeys].map(async ([id, key]) => [id, await seal(key, `pulse-dm-v1:${author}:${id}`, encode(groupMetadata))])));
+    assert.equal((await call(`${groupJob}/publish`, allGrant.token, 'POST', { id: groupFileId, envelopes: groupEnvelopes })).status, 201);
+    const { messages: [groupMessage] } = await (await call(`/groups/${groupId}/messages`, 'recipient')).json();
+    const groupPeerKey = await envelopeKey(identities.get(recipient), identities.get(author), author, recipient, allNonce);
+    assert.equal((await open(groupPeerKey, `pulse-dm-v1:${author}:${recipient}`, groupMessage)).toString(), groupMetadata);
+    assert.equal((await (await call('/messages?with=author', 'recipient')).json()).messages.length, 1);
+
+    const nextFile = hex(16);
+    assert.equal((await call(`/umbra/clips/${hex(16)}`, allGrant.token, 'POST', { ...groupUpload, id: nextFile })).status, 201);
+    assert.equal((await call(`/groups/${groupId}`, 'author', 'DELETE')).status, 200);
+    assert.equal((await call(`/umbra/clips/${nextFile}/0`, allGrant.token, 'PUT', groupChunk)).status, 404);
   } finally {
     if (child && child.exitCode === null) { const stopped = once(child, 'exit'); child.kill(); await stopped; }
     await rm(directory, { recursive: true, force: true });

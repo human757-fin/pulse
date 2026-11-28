@@ -1,4 +1,5 @@
 import { umbraEnvelopeKey } from './crypto';
+import './umbra.css';
 
 type Api = <T>(path: string, options?: RequestInit) => Promise<T>;
 type Target = { kind: 'dm' | 'group'; id: string; label: string; members: { id: string; publicKey: JsonWebKey }[] };
@@ -27,9 +28,11 @@ const fromBase64 = (value: string) => Uint8Array.from(atob(value), byte => byte.
 export function showUmbraApproval(app: HTMLElement, connection: Connection, user: { id: string; username: string }, ready: boolean, api: Api, close: () => void) {
   if (app.querySelector('#umbra-approval')) return;
   app.classList.remove('settings-view');
-  app.innerHTML = `<main class="auth-page" id="umbra-approval"><section class="auth-card"><div class="auth-brand"><img src="/pulse-mark.svg" alt=""><span>Umbra</span></div><h1>Connect Umbra Clips</h1><p id="umbra-account" class="auth-subtitle"></p><form class="auth-form"><label>Send clips to<select required disabled><option value="">Loading your chats…</option></select></label><p class="auth-subtitle">Umbra Clips can send encrypted clips to the chat you choose. You control automatic sharing in Umbra Clips.</p><p class="form-error" role="status" aria-live="polite"></p><button class="primary-button" type="submit" disabled>Approve connection</button></form><div class="auth-switch"><button type="button" id="umbra-close">Cancel</button></div></section></main>`;
+  app.innerHTML = `<main class="auth-page" id="umbra-approval"><section class="auth-card"><div class="auth-brand"><img src="/pulse-mark.svg" alt=""><span>Umbra</span></div><h1>Connect Umbra Clips</h1><p id="umbra-account" class="auth-subtitle"></p><form class="auth-form"><label><span id="umbra-target-label">Send clips to</span><select required disabled><option value="">Loading your chats…</option></select></label><label class="umbra-scope" hidden><input id="umbra-all-chats" type="checkbox" aria-describedby="umbra-scope-description"><span><strong>Trust all chats</strong><small id="umbra-scope-description">Pick clips from any chat you can post in. Automatic replays go to your default chat.</small></span></label><p class="form-error" role="status" aria-live="polite"></p><button class="primary-button" type="submit" disabled>Approve connection</button></form><div class="auth-switch"><button type="button" id="umbra-close">Cancel</button></div></section></main>`;
   const form = app.querySelector<HTMLFormElement>('#umbra-approval form')!;
   const select = form.querySelector('select')!;
+  const allChats = form.querySelector<HTMLInputElement>('#umbra-all-chats')!;
+  const targetLabel = form.querySelector('#umbra-target-label')!;
   const status = form.querySelector<HTMLElement>('[role=status]')!;
   const submit = form.querySelector<HTMLButtonElement>('button[type=submit]')!;
   const dismiss = app.querySelector<HTMLButtonElement>('#umbra-close')!;
@@ -43,11 +46,12 @@ export function showUmbraApproval(app: HTMLElement, connection: Connection, user
   }
   const endpoint = `/umbra/pairings/${connection.id}`;
   let targets: Target[] = [];
-  void api<{ targets: Target[] }>(endpoint).then(result => {
+  void api<{ targets: Target[]; supportsAllChats?: boolean }>(endpoint).then(result => {
     targets = result.targets;
     select.replaceChildren(new Option(targets.length ? 'Choose a chat' : 'No eligible chats', ''));
     targets.forEach((target, index) => select.add(new Option(target.label, String(index))));
     select.disabled = !targets.length;
+    allChats.closest('label')!.hidden = !result.supportsAllChats || !targets.length;
     if (!targets.length) status.textContent = 'Add a friend or join a chat with encryption enabled to send clips.';
   }).catch(error => { select.replaceChildren(new Option('Chats unavailable', '')); status.textContent = errorMessage(error); });
   select.onchange = () => {
@@ -55,11 +59,12 @@ export function showUmbraApproval(app: HTMLElement, connection: Connection, user
     submit.disabled = !target;
     status.textContent = target ? `Encrypted recipients in this chat, including you: ${target.members.length}.` : '';
   };
+  allChats.onchange = () => { targetLabel.textContent = allChats.checked ? 'Default chat' : 'Send clips to'; };
   form.onsubmit = async event => {
     event.preventDefault();
     if (!select.value || submit.disabled) return;
     const target = targets[Number(select.value)];
-    submit.disabled = select.disabled = dismiss.disabled = true;
+    submit.disabled = select.disabled = dismiss.disabled = allChats.disabled = true;
     status.textContent = 'Connecting Umbra Clips…';
     try {
       const linkNonce = toHex(crypto.getRandomValues(new Uint8Array(16)));
@@ -70,10 +75,10 @@ export function showUmbraApproval(app: HTMLElement, connection: Connection, user
       const encoder = new TextEncoder();
       const additionalData = encoder.encode(`pulse-umbra-pairing-v1:${connection.id}:${linkNonce}:${user.id}:${target.id}`);
       const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData }, key, encoder.encode(JSON.stringify(keys)));
-      await api(endpoint, { method: 'POST', body: JSON.stringify({ kind: target.kind, targetId: target.id, members: target.members, linkNonce, sealed: { iv: toBase64(iv), ciphertext: toBase64(new Uint8Array(ciphertext)) } }) });
-      status.textContent = `Approved for ${target.label}. Return to Umbra Clips to finish connecting.`;
+      await api(endpoint, { method: 'POST', body: JSON.stringify({ kind: target.kind, targetId: target.id, members: target.members, allChats: allChats.checked, linkNonce, sealed: { iv: toBase64(iv), ciphertext: toBase64(new Uint8Array(ciphertext)) } }) });
+      status.textContent = `Approved for ${allChats.checked ? 'all chats' : target.label}. Return to Umbra Clips to finish connecting.`;
       dismiss.textContent = 'Continue to Umbra';
-    } catch (error) { status.textContent = errorMessage(error); submit.disabled = select.disabled = false; }
+    } catch (error) { status.textContent = errorMessage(error); submit.disabled = select.disabled = allChats.disabled = false; }
     finally { dismiss.disabled = false; }
   };
 }
@@ -91,7 +96,7 @@ export function mountUmbraSettings(parent: HTMLElement, api: Api, connect: (conn
     else status.textContent = 'Enter the connection code shown in Umbra Clips.';
   };
   async function refreshLinks() {
-    const { links: active } = await api<{ links: { id: string; label: string; expiresAt: number }[] }>('/umbra/links');
+    const { links: active } = await api<{ links: { id: string; label: string; expiresAt: number; allChats?: boolean }[] }>('/umbra/links');
     links.replaceChildren();
     if (!active.length) links.textContent = 'No connected Umbra Clips devices.';
     for (const link of active) {
@@ -100,7 +105,8 @@ export function mountUmbraSettings(parent: HTMLElement, api: Api, connect: (conn
       button.type = 'button';
       button.textContent = 'Disconnect';
       button.setAttribute('aria-label', `Disconnect Umbra Clips from ${link.label}`);
-      row.append(`${link.label} · Expires ${new Date(link.expiresAt).toLocaleDateString()} `, button);
+      const scope = link.allChats ? `All chats · Default ${link.label}` : link.label;
+      row.append(`${scope} · Expires ${new Date(link.expiresAt).toLocaleDateString()} `, button);
       button.onclick = async () => {
         button.disabled = true;
         try { await api(`/umbra/links/${link.id}`, { method: 'DELETE' }); await refreshLinks(); status.textContent = 'Umbra Clips disconnected.'; }
@@ -113,7 +119,7 @@ export function mountUmbraSettings(parent: HTMLElement, api: Api, connect: (conn
   void refreshLinks().catch(error => { links.textContent = ''; status.textContent = errorMessage(error); });
 }
 
-type PickerLink = { id: string; label: string; nonce: string };
+type PickerLink = { id: string; label: string; nonce: string; allChats?: boolean };
 type Clip = { name: string; size: number };
 type Box = { iv: string; ciphertext: string };
 
@@ -136,6 +142,7 @@ export function showUmbraPicker(targetId: string, userId: string, api: Api, load
   let selected: PickerLink | undefined;
   let available: Clip[] = [];
   let links: PickerLink[] = [];
+  let target: (Target & { fingerprint: string }) | undefined;
   let sending = false;
   let activeLoad = 0;
   const encoder = new TextEncoder();
@@ -147,8 +154,14 @@ export function showUmbraPicker(targetId: string, userId: string, api: Api, load
     const key = await crypto.subtle.importKey('raw', keyBytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const context = `pulse-umbra-library-v1:${link.id}:${id}`;
-    const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: encoder.encode(`${context}:request`) }, key, encoder.encode(JSON.stringify({ action, name })));
-    await api(path, { method: 'POST', signal, body: JSON.stringify({ command: { iv: toBase64(iv), ciphertext: toBase64(new Uint8Array(ciphertext)) } }) });
+    const selectedTarget = link.allChats ? target : undefined;
+    if (link.allChats && !selectedTarget) throw new Error('This chat is unavailable. Reopen the clip picker.');
+    const destination = action === 'send' && selectedTarget ? {
+      id: selectedTarget.id, fingerprint: selectedTarget.fingerprint,
+      keys: Object.fromEntries(await Promise.all(selectedTarget.members.map(async member => [member.id, await umbraEnvelopeKey(userId, member.id, member.publicKey, link.nonce)] as const))),
+    } : undefined;
+    const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: encoder.encode(`${context}:request`) }, key, encoder.encode(JSON.stringify({ action, name, destination })));
+    await api(path, { method: 'POST', signal, body: JSON.stringify({ targetId: selectedTarget?.id, command: { iv: toBase64(iv), ciphertext: toBase64(new Uint8Array(ciphertext)) } }) });
     const deadline = Date.now() + 24_000;
     while (!signal.aborted && Date.now() < deadline) {
       await new Promise(resolve => window.setTimeout(resolve, 900));
@@ -181,10 +194,11 @@ export function showUmbraPicker(targetId: string, userId: string, api: Api, load
     } catch (error) { if (version === activeLoad && !signal.aborted) status.textContent = errorMessage(error); }
   }
 
-  void api<{ links: PickerLink[] }>(`/umbra/pickers?target=${encodeURIComponent(targetId)}`, { signal }).then(result => {
+  void api<{ links: PickerLink[]; target?: Target & { fingerprint: string } }>(`/umbra/pickers?target=${encodeURIComponent(targetId)}&manual=1`, { signal }).then(result => {
     links = result.links;
-    if (!links.length) { status.textContent = 'In Umbra Clips, sign in with Umbra and choose this chat as your destination.'; return; }
-    links.forEach((link, index) => devices.add(new Option(`${link.label} · Device ${index + 1}`, String(index))));
+    target = result.target;
+    if (!links.length) { status.textContent = 'Connect in Umbra Clips and choose this chat or enable Trust all chats.'; return; }
+    links.forEach((link, index) => devices.add(new Option(`${link.allChats ? 'All chats' : link.label} · Device ${index + 1}`, String(index))));
     dialog.querySelector<HTMLElement>('#umbra-device-row')!.hidden = links.length < 2;
     void load(links[0]);
   }).catch(error => { if (!signal.aborted) status.textContent = errorMessage(error); });

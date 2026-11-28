@@ -25,7 +25,7 @@ export function createUmbra({ db, persist, json, sessionUser, friendship, isBloc
       const server = db.servers.find(item => item.id === group.serverId);
       if (group.serverId && (!server || !hasServerPermission(server, user.id, 'send_messages'))) continue;
       const eligible = db.users.filter(member => group.members.includes(member.id) && member.publicKey && canAccessGroup(group, member.id) && !isBlocked(user.id, member.id));
-      if (eligible.length < 2 || eligible.length > 100) continue;
+      if (!eligible.some(member => member.id === user.id) || eligible.length > 100) continue;
       result.push(destination('group', group.id, server ? `${server.name} / #${group.name}` : group.name, eligible));
     }
     return result;
@@ -41,6 +41,18 @@ export function createUmbra({ db, persist, json, sessionUser, friendship, isBloc
     return target && fingerprint(target) === link.fingerprint ? target : undefined;
   }
 
+  function manualDestination(link, targetId) {
+    if (!link.allChats || typeof targetId !== 'string' || !idPattern.test(targetId)) return;
+    const user = db.users.find(item => item.id === link.userId);
+    return user && targets(user).find(target => target.id === targetId);
+  }
+
+  function uploadDestination(link, item) {
+    if (item.umbraTarget === undefined) return currentDestination(link);
+    const target = manualDestination(link, item.umbraTarget);
+    return target && fingerprint(target) === item.umbraFingerprint ? target : undefined;
+  }
+
   function getLink(req) {
     const token = bearer(req);
     if (!secretPattern.test(token)) return;
@@ -50,7 +62,7 @@ export function createUmbra({ db, persist, json, sessionUser, friendship, isBloc
 
   function canUpload(req, item) {
     const link = getLink(req);
-    return !!link && item?.umbraLink === link.id && !item.publishedAt && db.attachments.includes(item) && !!currentDestination(link);
+    return !!link && item?.umbraLink === link.id && !item.publishedAt && db.attachments.includes(item) && !!uploadDestination(link, item);
   }
 
   function revoke(id) {
@@ -83,7 +95,7 @@ export function createUmbra({ db, persist, json, sessionUser, friendship, isBloc
       if (typeof body.proofHash !== 'string' || !secretPattern.test(body.proofHash)) return reject(400, 'Invalid Umbra Clips pairing request.');
       if (pairings.size >= 1000) return reject(429, 'Too many pending Umbra Clips connections. Try again later.');
       const id = randomId();
-      pairings.set(id, { proofHash: body.proofHash, expiresAt: Date.now() + 300_000 });
+      pairings.set(id, { proofHash: body.proofHash, supportsAllChats: body.supportsAllChats === true, expiresAt: Date.now() + 300_000 });
       return respond(201, { id });
     }
 
@@ -106,18 +118,20 @@ export function createUmbra({ db, persist, json, sessionUser, friendship, isBloc
       const user = sessionUser(req);
       if (!user) return reject(401, 'Sign in to continue.');
       if (pairing.result) return reject(409, 'This Umbra Clips connection has already been approved.');
-      if (!claim && method === 'GET') return respond(200, { targets: targets(user) });
+      if (!claim && method === 'GET') return respond(200, { targets: targets(user), supportsAllChats: pairing.supportsAllChats });
       if (!claim && method === 'POST') {
         const target = targets(user).find(item => item.kind === body.kind && item.id === body.targetId);
         if (!target || JSON.stringify(target.members) !== JSON.stringify(body.members)) return reject(409, 'This chat or its encryption keys changed. Reload and try again.');
+        if (body.allChats === true && !pairing.supportsAllChats) return reject(409, 'Update Umbra Clips to allow all chats.');
         if (!validEnvelope(body.sealed) || !idPattern.test(body.linkNonce || '')) return reject(400, 'Invalid encrypted Umbra Clips connection.');
         db.umbraLinks = db.umbraLinks.filter(link => link.expiresAt > Date.now());
         if (db.umbraLinks.filter(link => link.userId === user.id).length >= 10) return reject(409, 'Disconnect an Umbra Clips device in Umbra settings first.');
         const linkId = randomId();
         const token = randomBytes(32).toString('hex');
         const expiresAt = Date.now() + 90 * day;
-        pairing.link = { id: linkId, tokenHash: digest(token), userId: user.id, targetId: target.id, kind: target.kind, label: target.label, fingerprint: fingerprint(target), nonce: body.linkNonce, expiresAt };
-        pairing.result = { linkId, token, userId: user.id, username: user.username, targetId: target.id, label: target.label, expiresAt, sealed: body.sealed, linkNonce: body.linkNonce };
+        const allChats = body.allChats === true;
+        pairing.link = { id: linkId, tokenHash: digest(token), userId: user.id, targetId: target.id, kind: target.kind, label: target.label, fingerprint: fingerprint(target), nonce: body.linkNonce, expiresAt, allChats };
+        pairing.result = { linkId, token, userId: user.id, username: user.username, targetId: target.id, label: target.label, expiresAt, sealed: body.sealed, linkNonce: body.linkNonce, allChats };
         return respond(201, { ok: true });
       }
     }
@@ -125,14 +139,18 @@ export function createUmbra({ db, persist, json, sessionUser, friendship, isBloc
     if (path === '/links' && method === 'GET') {
       const user = sessionUser(req);
       if (!user) return reject(401, 'Sign in to continue.');
-      return respond(200, { links: db.umbraLinks.filter(link => link.userId === user.id && link.expiresAt > Date.now()).map(({ id, label, expiresAt }) => ({ id, label, expiresAt })) });
+      return respond(200, { links: db.umbraLinks.filter(link => link.userId === user.id && link.expiresAt > Date.now()).map(({ id, label, expiresAt, allChats }) => ({ id, label, expiresAt, allChats })) });
     }
     if (path === '/pickers' && method === 'GET') {
       const user = sessionUser(req);
       if (!user) return reject(401, 'Sign in to continue.');
-      const target = new URL(req.url, 'http://localhost').searchParams.get('target');
-      const links = db.umbraLinks.filter(link => link.userId === user.id && link.targetId === target && link.expiresAt > Date.now() && currentDestination(link));
-      return respond(200, { links: links.map(({ id, label, nonce }) => ({ id, label, nonce })) });
+      const params = new URL(req.url, 'http://localhost').searchParams;
+      const allowManual = params.get('manual') === '1';
+      const target = targets(user).find(target => target.id === params.get('target'));
+      if (!target) return respond(200, { links: [] });
+      const snapshot = fingerprint(target);
+      const links = db.umbraLinks.filter(link => link.userId === user.id && link.expiresAt > Date.now() && ((allowManual && link.allChats) || (link.targetId === target.id && link.fingerprint === snapshot)));
+      return respond(200, { links: links.map(({ id, label, nonce, allChats }) => ({ id, label, nonce, allChats: allowManual && !!allChats })), ...(allowManual && links.some(link => link.allChats) ? { target: { ...target, fingerprint: snapshot } } : {}) });
     }
     const linkRequest = path.match(/^\/links\/([a-f0-9]{32})$/);
     if (linkRequest && method === 'DELETE') {
@@ -158,10 +176,11 @@ export function createUmbra({ db, persist, json, sessionUser, friendship, isBloc
         const user = sessionUser(req);
         if (!user) return reject(401, 'Sign in to continue.');
         const link = db.umbraLinks.find(link => link.id === linkId && link.userId === user.id && link.expiresAt > now);
-        if (!link || !currentDestination(link)) return reject(409, 'Reconnect Umbra Clips to this chat first.');
+        if (!link) return reject(409, 'Reconnect Umbra Clips to this chat first.');
         const existing = libraryRequests.get(requestId);
         if (method === 'GET' && existing?.linkId === linkId) return respond(200, existing.result ? { result: existing.result } : { pending: true });
         if (method !== 'POST') return reject(404, 'The Umbra Clips request expired. Check that Umbra Clips is running and try again.');
+        if (!(body.targetId === undefined ? currentDestination(link) : manualDestination(link, body.targetId))) return reject(409, 'Umbra Clips is unavailable for this chat.');
         if (!validEnvelope(body.command) || existing) return reject(400, 'Invalid Umbra Clips request.');
         if (libraryRequests.size >= 2000 || [...libraryRequests.values()].filter(request => request.linkId === linkId && !request.result).length >= 4) return reject(429, 'Too many pending Umbra Clips requests. Try again shortly.');
         libraryRequests.set(requestId, { linkId, command: body.command, expiresAt: now + 30_000 });
@@ -185,8 +204,6 @@ export function createUmbra({ db, persist, json, sessionUser, friendship, isBloc
     if (!clipRequest) return reject(404, 'Umbra Clips route not found.');
     const link = getLink(req);
     if (!link) return reject(401, 'Reconnect Umbra Clips to Umbra.');
-    const target = currentDestination(link);
-    if (!target) return reject(409, 'This Umbra chat or its encryption keys changed. Reconnect Umbra Clips to approve the destination again.');
     const [, jobId, publish] = clipRequest;
     const items = db.attachments.filter(item => item.umbraLink === link.id && item.umbraJob === jobId);
     const sent = items.some(item => item.publishedAt);
@@ -196,11 +213,14 @@ export function createUmbra({ db, persist, json, sessionUser, friendship, isBloc
 
     if (!publish) {
       pruneUploads();
-      const { id, size, ivPrefix } = body;
+      const { id, size, ivPrefix, targetId, targetFingerprint } = body;
       if (!idPattern.test(id || '') || !Number.isSafeInteger(size) || size < 1 || size > maxBytes || !validBinary(ivPrefix, 8)) return reject(400, 'Invalid Umbra Clips clip upload.');
+      if ((targetId === undefined && targetFingerprint !== undefined) || (targetId !== undefined && (typeof targetFingerprint !== 'string' || !secretPattern.test(targetFingerprint)))) return reject(400, 'Invalid clip destination.');
+      const target = uploadDestination(link, { umbraTarget: targetId, umbraFingerprint: targetFingerprint });
+      if (!target || (targetId !== undefined && targetId !== target.id)) return reject(409, 'The chat or its encryption keys changed. Choose the clip in Umbra again.');
       const existing = db.attachments.find(item => item.id === id);
       if (existing) {
-        if (existing.umbraLink === link.id && existing.umbraJob === jobId && existing.size === size && existing.ivPrefix === ivPrefix) return respond(200, { sent: false });
+        if (existing.umbraLink === link.id && existing.umbraJob === jobId && existing.umbraTarget === targetId && existing.umbraFingerprint === targetFingerprint && existing.size === size && existing.ivPrefix === ivPrefix) return respond(200, { sent: false });
         return reject(409, 'That attachment ID is already in use.');
       }
       const pending = db.attachments.filter(item => item.umbraLink === link.id && !item.publishedAt);
@@ -210,7 +230,7 @@ export function createUmbra({ db, persist, json, sessionUser, friendship, isBloc
       }
       if (pending.filter(item => item.umbraJob !== jobId).length >= 8) return reject(429, 'Too many unfinished Umbra Clips uploads. Try again later.');
       const destination = target.kind === 'dm' ? { to: target.id } : { groupId: target.id, recipients: target.members.map(member => member.id) };
-      db.attachments.push({ id, from: link.userId, ...destination, umbraLink: link.id, umbraJob: jobId, size, ivPrefix, chunkSize, chunkCount: Math.ceil(size / chunkSize), chunks: [], createdAt: new Date().toISOString() });
+      db.attachments.push({ id, from: link.userId, ...destination, umbraLink: link.id, umbraJob: jobId, ...(targetId ? { umbraTarget: targetId, umbraFingerprint: targetFingerprint } : {}), size, ivPrefix, chunkSize, chunkCount: Math.ceil(size / chunkSize), chunks: [], createdAt: new Date().toISOString() });
       persist();
       return respond(201, { sent: false });
     }
@@ -218,6 +238,8 @@ export function createUmbra({ db, persist, json, sessionUser, friendship, isBloc
     const item = items.find(item => item.id === body.id);
     const { envelopes } = body;
     if (!item || item.chunks.length !== item.chunkCount) return reject(409, 'Finish uploading the clip before sending it.');
+    const target = uploadDestination(link, item);
+    if (!target) return reject(409, 'The chat or its encryption keys changed. Choose the clip in Umbra again.');
     if (!envelopes || Array.isArray(envelopes) || typeof envelopes !== 'object' || Object.keys(envelopes).length !== target.members.length || !target.members.every(({ id }) => Object.hasOwn(envelopes, id) && validEnvelope(envelopes[id]))) return reject(400, 'The clip encryption envelopes are invalid.');
     const copies = target.kind === 'dm' ? { to: target.id, ...envelopes[target.id], selfEnvelope: envelopes[link.userId] } : { groupId: target.id, envelopes };
     item.publishedAt = new Date().toISOString();
