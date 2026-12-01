@@ -159,7 +159,7 @@ async function getReleaseUpdate(channel, target, currentVersion) {
   const cached = updaterCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) return cached.update;
   const headers = { Accept: 'application/vnd.github+json', 'User-Agent': 'Umbra-Updater', 'X-GitHub-Api-Version': '2022-11-28' };
-  const releasesResponse = await fetch('https://api.github.com/repos/human757-fin/pulse/releases?per_page=30', { headers, signal: AbortSignal.timeout(10_000) });
+  const releasesResponse = await fetch('https://api.github.com/repositories/1436066968/releases?per_page=30', { headers, signal: AbortSignal.timeout(10_000) });
   if (!releasesResponse.ok) throw new Error(`GitHub releases request failed (${releasesResponse.status}).`);
   const releases = await releasesResponse.json();
   const current = parseReleaseVersion(currentVersion);

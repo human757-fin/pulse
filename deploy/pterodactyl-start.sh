@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pterodactyl entrypoint for Pulse voice signaling and Cloudflare Tunnel.
+# Pterodactyl entrypoint for Umbra voice signaling and Cloudflare Tunnel.
 # Keep this script in the foreground so Pterodactyl can stop both processes.
 set -Eeuo pipefail
 
@@ -13,7 +13,7 @@ tunnel_log="$app_dir/logs/cloudflared.log"
 web_log="$app_dir/logs/pulse-web.log"
 
 if [[ ! -f server/signaling.mjs ]]; then
-  echo "Missing server/signaling.mjs. Upload or clone the Pulse repository first."
+  echo "Missing server/signaling.mjs. Upload or clone the Umbra repository first."
   exit 1
 fi
 
@@ -26,7 +26,7 @@ if [[ -z "$cloudflared_bin" || ! -x "$cloudflared_bin" ]]; then
 fi
 
 if [[ ! -f package-lock.json ]]; then
-  echo "Missing package-lock.json. Upload or clone the Pulse repository first."
+  echo "Missing package-lock.json. Upload or clone the Umbra repository first."
   exit 1
 fi
 
@@ -62,7 +62,7 @@ if [[ "$auto_update" == "true" ]] && [[ "$(git -C "$app_dir" rev-parse --is-insi
       echo "Already up to date ($before_commit)."
     elif git -C "$app_dir" merge-base --is-ancestor "$before_commit" "$remote_commit"; then
       if git -C "$app_dir" merge --ff-only "$remote_commit"; then
-        echo "Updated Pulse from $before_commit to $remote_commit; installing dependencies and building..."
+        echo "Updated Umbra from $before_commit to $remote_commit; installing dependencies and building..."
         npm ci
         npm run build
       else
@@ -91,7 +91,7 @@ if [[ ! -d node_modules ]]; then
 fi
 
 if [[ ! -f dist/index.html ]]; then
-  echo "Building Pulse client..."
+  echo "Building Umbra client..."
   npm run build
 fi
 
@@ -106,22 +106,22 @@ if [[ ! "$egg_port2" =~ ^[1-9][0-9]{0,4}$ ]] || (( 10#$egg_port2 > 65535 )); the
 fi
 export PULSE_WEB_PORT="$egg_port2"
 export PULSE_API_URL="http://127.0.0.1:${PULSE_WEB_PORT}"
-echo "Pulse signaling will listen on 0.0.0.0:${PULSE_VOICE_PORT}"
-echo "Pulse website and API will listen on 0.0.0.0:${PULSE_WEB_PORT}"
+echo "Umbra signaling will listen on 0.0.0.0:${PULSE_VOICE_PORT}"
+echo "Umbra website and API will listen on 0.0.0.0:${PULSE_WEB_PORT}"
 
 echo "Starting Cloudflare Tunnel. Logs: $tunnel_log"
 "$cloudflared_bin" tunnel --no-autoupdate run --token "$CLOUDFLARE_TUNNEL_TOKEN" >>"$tunnel_log" 2>&1 &
 tunnel_pid=$!
 
-echo "Starting Pulse voice signaling. Logs: $voice_log"
+echo "Starting Umbra voice signaling. Logs: $voice_log"
 node server/signaling.mjs >>"$voice_log" 2>&1 &
 voice_pid=$!
-echo "Starting Pulse website and account API. Logs: $web_log"
+echo "Starting Umbra website and account API. Logs: $web_log"
 node server/app.mjs >>"$web_log" 2>&1 &
 web_pid=$!
 
 stop() {
-  echo "Stopping Pulse services and Cloudflare Tunnel..."
+  echo "Stopping Umbra services and Cloudflare Tunnel..."
   kill "$voice_pid" "$web_pid" "$tunnel_pid" 2>/dev/null || true
   wait "$voice_pid" "$web_pid" "$tunnel_pid" 2>/dev/null || true
 }

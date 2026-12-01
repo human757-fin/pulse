@@ -32,10 +32,10 @@ async function saveIdentity(record: IdentityRecord): Promise<void> {
   });
 }
 
-export async function initializeIdentity(userId: string, uploadPublicKey: (key: JsonWebKey) => Promise<void>, registeredKey?: JsonWebKey): Promise<void> {
+export async function initializeIdentity(userId: string, uploadPublicKey: (key: JsonWebKey) => Promise<void>, registeredKey?: JsonWebKey, missingKeyMessage = 'Approve Umbra Clips from the Umbra app or browser that already holds your chat encryption key.'): Promise<void> {
   if (!crypto.subtle || !indexedDB) throw new Error('This device does not support Umbra encryption. Update Microsoft Edge WebView2 or use a current browser.');
   let record = await storedIdentity(userId);
-  if (registeredKey && (!record || keyFingerprint(record.publicKey) !== keyFingerprint(registeredKey))) throw new Error('Approve Umbra Clips from the Umbra app or browser that already holds your chat encryption key.');
+  if (registeredKey && (!record || keyFingerprint(record.publicKey) !== keyFingerprint(registeredKey))) throw new Error(missingKeyMessage);
   if (!record) {
     const pair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
     record = { userId, pair, publicKey: await crypto.subtle.exportKey('jwk', pair.publicKey) };
@@ -47,6 +47,24 @@ export async function initializeIdentity(userId: string, uploadPublicKey: (key: 
 
 function keyFingerprint(key: JsonWebKey): string {
   return `${key.kty || ''}|${key.crv || ''}|${key.x || ''}|${key.y || ''}`;
+}
+
+export async function exportBrowserIdentity(userId: string): Promise<IdentityRecord> {
+  const record = await storedIdentity(userId);
+  if (!record) throw new Error('This browser does not have your existing Umbra key. Open the old address in the browser you originally used.');
+  return record;
+}
+
+export async function importBrowserIdentity(record: IdentityRecord): Promise<void> {
+  if (!record || !/^[a-f0-9]{32}$/.test(record.userId) || !(record.pair?.privateKey instanceof CryptoKey)
+    || !(record.pair.publicKey instanceof CryptoKey) || record.pair.privateKey.type !== 'private'
+    || record.pair.privateKey.extractable || record.pair.privateKey.algorithm.name !== 'ECDH'
+    || !record.pair.privateKey.usages.includes('deriveBits')) throw new Error('The transfer did not contain a valid browser key.');
+  const publicKey = await crypto.subtle.exportKey('jwk', record.pair.publicKey);
+  if (publicKey.kty !== 'EC' || publicKey.crv !== 'P-256' || keyFingerprint(publicKey) !== keyFingerprint(record.publicKey)) throw new Error('The browser key could not be verified.');
+  const existing = await storedIdentity(record.userId);
+  if (existing && keyFingerprint(existing.publicKey) !== keyFingerprint(publicKey)) throw new Error('This browser already has a different key for that account. Your current key was kept.');
+  await saveIdentity(record);
 }
 
 async function peerKey(userId: string, fetchPeerKey: PeerKeyFetcher): Promise<CryptoKey> {

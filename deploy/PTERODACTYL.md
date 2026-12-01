@@ -2,14 +2,16 @@
 
 This setup runs Umbra's website/API and voice signaling in one Pterodactyl VPS egg. Allocate **two TCP ports** to this server in the Panel. The first allocation is provided as `SERVER_PORT`. This egg exposes its second port as **PORT 2** (`port2`) and writes it to `/vps.config` inside the guest filesystem. Umbra reads the egg value from the environment or that generated config file for its website/API listener, then exits with an explanatory error if it is blank or invalid. The VPS egg uses the same value in its port mapping.
 
-In the same Cloudflare Tunnel, configure two Public Hostnames:
+In the existing Cloudflare Tunnel, add the new routes in this order and keep the previous routes available for installed clients:
 
 | Hostname | Service | Use |
 | --- | --- | --- |
+| `umbra.solarfyi.dev` with path `^/voice$` | `http://localhost:7777` | Umbra voice signaling |
+| `umbra.solarfyi.dev` with no path | `http://localhost:7779` | Umbra website, API, and desktop updates |
 | `voice.overclockd.shop` | `http://127.0.0.1:SERVER_PORT` | WebSocket signaling at `/voice` |
 | `pulse.overclockd.shop` | `http://127.0.0.1:PORT_2` | Website and `/api/*` account/chat API |
 
-Replace the port names above with the numeric values from the Panel. Both hostnames can route through the same tunnel token/connector. Cloudflare provides HTTPS/WSS at the public hostnames. Voice audio remains WebRTC peer-to-peer unless TURN is separately configured; Cloudflare Tunnel does not carry TURN UDP media.
+The numeric ports are for the existing deployment. Use the actual allocations from the Panel on another deployment. In **Networking → Tunnels → voice → Routes**, keep the `/voice` route above the general route for the same hostname. The existing connector and token serve all routes. Cloudflare provides HTTPS/WSS at the public hostnames. Voice audio remains WebRTC peer-to-peer unless TURN is separately configured.
 
 ## No-terminal setup for the VPS egg
 
@@ -75,15 +77,17 @@ The workflow checks the server state, sends `kill` if it is online, waits until 
 
 ## Configure the Cloudflare Tunnel
 
-In Cloudflare Zero Trust, add both Public Hostnames listed above and route them to their corresponding local HTTP services. The website/API runs on the second allocation; voice runs on the first. Start the Pterodactyl server and check `logs/pulse-web.log`, `logs/pulse-voice.log`, and `logs/cloudflared.log` if a hostname does not connect.
+In Cloudflare Zero Trust, add the published routes listed above to the same tunnel. A healthy chat route returns `{"ok":true}` at `https://umbra.solarfyi.dev/api/health`. A healthy voice route upgrades a WebSocket on `/voice`. Check `logs/pulse-web.log`, `logs/pulse-voice.log`, and `logs/cloudflared.log` if a hostname does not connect.
 
 In Umbra, set **Signaling server** to:
 
 ```text
-wss://voice.overclockd.shop/voice
+wss://umbra.solarfyi.dev/voice
 ```
 
-On the website, the signaling address is inferred from `pulse.overclockd.shop` as `wss://voice.overclockd.shop/voice`. Open a friend's DM and press **Call**. Your friend opens the same DM and presses **Call** too. Calls use the signed-in Umbra account; no shared voice token is requested. Desktop builds default to the Umbra site and voice host; `.env.local` can override them with `VITE_PULSE_SIGNAL_URL=wss://voice.overclockd.shop/voice` and `VITE_PULSE_API_URL=https://pulse.overclockd.shop`. Current Edge/WebView2 or Chrome is required for encrypted audio transforms.
+Umbra picks the new voice route when available. Open a friend's DM and press **Call**. Your friend opens the same DM and presses **Call** too. Calls use the signed-in Umbra account and need no shared voice token. Override desktop defaults in `.env.local` with `VITE_UMBRA_SIGNAL_URL` and `VITE_UMBRA_API_URL`. Current Edge/WebView2 or Chrome is required for encrypted audio transforms.
+
+Existing browser users can use **Move a browser key from the old address** on the new sign-in page. Open the previous address in the browser that has the encryption key. The transfer copies it directly between browser tabs. Sign in normally at the new address afterward. Keep the old API route for Pulse installations that still use it to receive signed updates.
 
 ## Optional TURN media relay on the VPS
 

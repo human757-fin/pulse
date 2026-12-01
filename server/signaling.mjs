@@ -120,7 +120,7 @@ function consume(client, chunk) {
   }
 }
 
-const server = createServer((_, response) => { response.writeHead(404); response.end('Umbra voice signaling'); });
+const server = createServer((_, response) => { response.writeHead(404, { 'Access-Control-Allow-Origin': '*' }); response.end('Umbra voice signaling'); });
 server.on('upgrade', (request, socket) => {
   const key = request.headers['sec-websocket-key'];
   if (new URL(request.url || '/', 'http://localhost').pathname !== '/voice' || request.headers.upgrade?.toLowerCase() !== 'websocket' || !key) { socket.destroy(); return; }

@@ -38,7 +38,7 @@ In **Umbra Clips**, open **Settings → Umbra → Sign in with Umbra**. Enable *
 
 Choose **Send from Umbra Clips** in a chat to pick a recent clip from your capture PC. The picker lists clip names and sizes. Umbra Clips uploads the selected file as an encrypted attachment. Enable automatic sharing in Umbra Clips to send subsequent short and long replay saves to the default chat. Reconnect older single-chat links to grant access to all chats.
 
-The chat app was previously called Pulse and appears as **Umbra Chat** in Windows. Update the server and web build together and use the matching desktop client for pairing and clip playback. Existing accounts and messages use the same data folder. If you have an older Pulse NSIS install, remove its Windows app entry before installing Umbra Chat. Leave any app-data removal option unchecked.
+The chat app was previously called Pulse and appears as **Umbra Chat** in Windows. Existing Pulse installs can use **Check for updates** to receive the signed Umbra release. The Windows update keeps the existing app profile. Browser users moving to `umbra.solarfyi.dev` can choose **Move a browser key from the old address** on the sign-in page.
 
 ## VPS deployment
 

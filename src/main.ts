@@ -4,11 +4,14 @@ import './refresh.css';
 import './accessibility.css';
 import { AttachmentDrafts } from './attachment-drafts';
 import { installCompatibilityPicture } from './video-picture';
+import { TaskQueue } from './task-queue';
+import { saveDesktopDownload } from './download-save';
 import QRCode from 'qrcode';
 import packageInfo from '../package.json';
 import { createAttachmentCipher, createGroupAttachmentCipher, decryptFile, decryptMessage, encryptMessage, initializeIdentity, voiceEncryptionKey } from './crypto';
 import { VoiceClient, type ScreenShareSettings, type VoiceParticipant, type VoiceState, type VoiceUpdate } from './voice';
 import { mountUmbraSettings, readUmbraConnection, showUmbraApproval, showUmbraPicker } from './umbra';
+import { hostedVoiceUrl, preferredHostedOrigin, PREVIOUS_UMBRA_ORIGIN, receiveBrowserKey, sendingBrowserKey, showBrowserKeyMove, UMBRA_ORIGIN } from './browser-move';
 
 type Presence = 'online' | 'idle' | 'away' | 'dnd' | 'offline';
 type User = { id: string; username: string; email?: string; emailVerified?: boolean; twoFactorEnabled?: boolean; authenticatorEnabled?: boolean; displayName?: string; bio?: string; profileVersion?: string; avatar?: string; banner?: string; presence?: Presence; presencePreference?: Exclude<Presence, 'offline'>; customStatus?: string; encryptionReady?: boolean };
@@ -31,7 +34,10 @@ document.addEventListener('drop', event => { if (hasDraggedFiles(event)) event.p
 const runningInTauri = window.location.protocol === 'tauri:' || '__TAURI_INTERNALS__' in window;
 let umbraConnection = readUmbraConnection();
 if (umbraConnection) sessionStorage.setItem('pulse.umbra-protect-key', '1');
-const apiBase = (import.meta.env.VITE_PULSE_API_URL || (runningInTauri ? 'https://pulse.overclockd.shop' : window.location.origin)).replace(/\/$/, '');
+const configuredApi = import.meta.env.VITE_UMBRA_API_URL || import.meta.env.VITE_PULSE_API_URL;
+let hostedOrigin = PREVIOUS_UMBRA_ORIGIN;
+let hostedSignal = 'wss://voice.overclockd.shop/voice';
+let apiBase = (configuredApi || (runningInTauri ? hostedOrigin : window.location.origin)).replace(/\/$/, '');
 let token = localStorage.getItem('pulse.authToken') || '';
 localStorage.removeItem('pulse.voiceToken');
 let me: User | undefined;
@@ -72,7 +78,7 @@ let outgoingCallInviteId = '';
 let voiceMuted = false;
 let voiceDeafened = false;
 let unreadCounts: Record<string, number> = {};
-let authMode: 'login' | 'signup' = umbraConnection ? 'login' : 'signup';
+let authMode: 'login' | 'signup' = umbraConnection || sendingBrowserKey || window.location.origin === UMBRA_ORIGIN ? 'login' : 'signup';
 let authPhase: 'credentials' | 'verify-email' | 'verify-two-factor' = 'credentials';
 let pendingAuth: { challengeId: string; email?: string; username?: string; password?: string; method?: 'email' | 'totp' } | undefined;
 let authError = '';
@@ -133,12 +139,21 @@ const decryptedCache = new Map<string, string>();
 const attachmentUrlCache = new Map<string, string>();
 const videoValidationErrors = new Map<string, string>();
 const pendingAttachmentLoads = new Map<string, Promise<{ url: string; name: string }>>();
+const attachmentTransfers = new TaskQueue(2);
+const downloadQueue = new TaskQueue(2);
+const saveQueue = new TaskQueue(1);
 const previewTransfers = new Map<string, { percent: number; error?: string }>();
-type DownloadState = { state: 'downloading' | 'complete' | 'error'; percent: number; error?: string };
+type DownloadState = { state: 'queued' | 'downloading' | 'saving' | 'ready' | 'requested' | 'cancelled' | 'complete' | 'error'; percent: number; error?: string };
 const attachmentDownloads = new Map<string, DownloadState>();
 function downloadLabel(value: DownloadState) {
+  if (value.state === 'queued') return 'Download queued';
+  if (value.state === 'saving') return `Saving file · ${value.percent}%`;
+  if (value.state === 'ready') return 'Ready to save. Click the download icon again.';
+  if (value.state === 'requested') return 'Sent to browser downloads';
+  if (value.state === 'cancelled') return 'Save cancelled. Click download to try again.';
   return value.state === 'complete' ? 'Download complete' : value.state === 'error' ? value.error || 'Download failed. Try again.' : `Downloading and decrypting · ${value.percent}%`;
 }
+function downloadActive(value?: DownloadState) { return !!value && ['queued', 'downloading', 'saving'].includes(value.state); }
 function updateDownload(id: string, value: DownloadState) {
   attachmentDownloads.set(id, value);
   app.querySelectorAll<HTMLElement>(`[data-download-status="${id}"]`).forEach(status => {
@@ -149,15 +164,17 @@ function updateDownload(id: string, value: DownloadState) {
   app.querySelectorAll<HTMLButtonElement>(`[data-attachment-download="${id}"].attachment-icon-download`).forEach(button => {
     button.innerHTML = value.state === 'complete' ? downloadCompleteIcon : downloadAttachmentIcon;
     button.dataset.state = value.state;
-    button.disabled = value.state === 'downloading';
+    button.disabled = downloadActive(value);
     button.title = downloadLabel(value);
     button.setAttribute('aria-label', downloadLabel(value));
   });
 }
 function attachmentDownloadControl(id: string, name: string) {
   const state = attachmentDownloads.get(id);
+  const cached = attachmentUrlCache.get(id);
+  if (!runningInTauri && cached && (state?.state === 'ready' || state?.state === 'requested')) return `<a class="attachment-icon-download" data-browser-save="${esc(id)}" href="${esc(cached)}" download="${esc(name)}" title="Save ${esc(name)}" aria-label="Save ${esc(name)}">${downloadAttachmentIcon}</a>`;
   const label = state?.state === 'complete' ? 'Download complete. Download again' : state?.state === 'downloading' ? downloadLabel(state) : `Download ${name}`;
-  return `<button type="button" class="attachment-icon-download" data-attachment-download="${esc(id)}" data-state="${state?.state || ''}" title="${esc(label)}" aria-label="${esc(label)}" ${state?.state === 'downloading' ? 'disabled' : ''}>${state?.state === 'complete' ? downloadCompleteIcon : downloadAttachmentIcon}</button>`;
+  return `<button type="button" class="attachment-icon-download" data-attachment-download="${esc(id)}" data-state="${state?.state || ''}" title="${esc(label)}" aria-label="${esc(label)}" ${downloadActive(state) ? 'disabled' : ''}>${state?.state === 'complete' ? downloadCompleteIcon : downloadAttachmentIcon}</button>`;
 }
 let previewObserver: IntersectionObserver | undefined;
 const senderEnvelopeMigrations = new Set<string>();
@@ -169,7 +186,10 @@ const groupChatIcon = '<span class="group-chat-icon"><svg width="16" height="16"
 const pulseGlyph = '<img src="/pulse-mark.svg" width="24" height="24" alt="">';
 const avatarWithPresence = (user: User, className = '') => avatar(user, className).replace('</span>', `<i class="presence-mark ${user.presence || 'offline'}" title="${presenceLabel(user.presence)}" aria-label="${presenceLabel(user.presence)}"></i></span>`);
 const time = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-const signalUrl = () => localStorage.getItem('pulse.signalUrl') || import.meta.env.VITE_PULSE_SIGNAL_URL || (runningInTauri ? 'wss://voice.overclockd.shop/voice' : window.location.hostname.startsWith('pulse.') ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.hostname.replace(/^pulse\./, 'voice.')}/voice` : 'ws://127.0.0.1:8787');
+const signalUrl = () => localStorage.getItem('pulse.signalUrl') || import.meta.env.VITE_UMBRA_SIGNAL_URL || import.meta.env.VITE_PULSE_SIGNAL_URL
+  || ((runningInTauri ? apiBase : window.location.origin) === UMBRA_ORIGIN ? hostedSignal
+    : runningInTauri ? hostedSignal
+      : window.location.hostname.startsWith('pulse.') ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.hostname.replace(/^pulse\./, 'voice.')}/voice` : 'ws://127.0.0.1:8787');
 
 async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(`${apiBase}/api${path}`, { ...options, headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...options.headers } });
@@ -233,6 +253,7 @@ function renderAuth() {
   app.innerHTML = `<main class="auth-page"><section class="auth-card"><div class="auth-brand"><img src="/pulse-mark.svg" alt=""><span>Umbra</span></div><div class="eyebrow">YOUR SPACE, YOUR PEOPLE</div><h1>${title}</h1><p class="auth-subtitle">${subtitle}</p><form id="auth-form" class="auth-form">${fields}<p class="form-error">${esc(authError)}</p><button class="primary-button" type="submit" ${busy ? 'disabled' : ''}>${busy ? 'Please wait…' : authPhase === 'verify-email' ? 'Verify email' : authPhase === 'verify-two-factor' ? 'Verify and sign in' : authMode === 'signup' ? 'Send verification code' : 'Sign in'}</button></form>${verification ? `<div class="auth-switch">${authPhase === 'verify-email' ? '<button id="auth-resend">Resend code</button>' : ''}<button id="auth-back">Back</button></div>` : `<div class="auth-switch">${authMode === 'signup' ? 'Already have an account?' : 'New to Umbra?'} <button id="auth-switch">${authMode === 'signup' ? 'Sign in' : 'Create an account'}</button></div>`}<footer>Umbra is in early access. Messages are stored on the Umbra server.</footer></section></main>`;
   if (authMode === 'login' && authPhase === 'credentials') {
     app.querySelector('#auth-form')?.insertAdjacentHTML('afterend', '<div class="auth-switch"><button type="button" id="forgot-password">Forgot password?</button></div>');
+    if (window.location.origin === UMBRA_ORIGIN) app.querySelector('#auth-form')?.insertAdjacentHTML('afterend', `<div class="auth-switch"><a href="${PREVIOUS_UMBRA_ORIGIN}/?move-browser-key">Move a browser key from the old address</a></div>`);
     app.querySelector('#forgot-password')?.addEventListener('click', () => { passwordResetOpen = true; passwordResetStage = 'email'; passwordResetChallenge = ''; renderAuth(); });
   }
   app.querySelector<HTMLButtonElement>('#auth-switch')?.addEventListener('click', () => { authMode = authMode === 'signup' ? 'login' : 'signup'; authPhase = 'credentials'; pendingAuth = undefined; authError = ''; renderAuth(); });
@@ -352,7 +373,8 @@ function messageBody(text: string) {
     const { id } = JSON.parse(text.slice(attachmentV2Prefix.length));
     if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) return content;
     const state = attachmentDownloads.get(id);
-    const downloadable = content.replace(/<a (?=[^>]*\bdownload=)/g, `<a data-attachment-download="${id}" `);
+    const attribute = !runningInTauri && (state?.state === 'ready' || state?.state === 'requested') ? 'data-browser-save' : 'data-attachment-download';
+    const downloadable = content.replace(/<a (?![^>]*data-browser-save)(?=[^>]*\bdownload=)/g, `<a ${attribute}="${id}" `);
     return `${downloadable}<p class="attachment-transfer-status" data-download-status="${id}" data-state="${state?.state || ''}" role="status" ${state ? '' : 'hidden'}>${state ? esc(downloadLabel(state)) : ''}</p>`;
   } catch { return content; }
 }
@@ -394,9 +416,11 @@ function readImage(file: File | undefined, maxBytes: number, label: string, allo
 const fetchFriendKey = async (userId: string) => (await api<{ publicKey: JsonWebKey }>(`/keys/${encodeURIComponent(userId)}`)).publicKey;
 async function initializeAccountCrypto(user: User) {
   cryptoReady = false;
-  const protectKey = umbraConnection || sessionStorage.getItem('pulse.umbra-protect-key');
+  const movingAddress = sendingBrowserKey || window.location.origin === UMBRA_ORIGIN;
+  const protectKey = movingAddress || umbraConnection || sessionStorage.getItem('pulse.umbra-protect-key');
   const registeredKey = protectKey && user.encryptionReady ? await fetchFriendKey(user.id) : undefined;
-  await initializeIdentity(user.id, async publicKey => { await api('/keys', { method: 'POST', body: JSON.stringify({ publicKey }) }); }, registeredKey);
+  await initializeIdentity(user.id, async publicKey => { await api('/keys', { method: 'POST', body: JSON.stringify({ publicKey }) }); }, registeredKey,
+    movingAddress ? 'Move your browser key from the old Umbra address to open your existing chats.' : undefined);
   cryptoReady = true;
 }
 async function refreshMessages(target: User | GroupChat | undefined = activeGroup || activeFriend) {
@@ -597,7 +621,7 @@ function setupServerPanels() {
     channelContainer.append(grouped);
   }
   if (!serverSettingsOpen && !invitingServerMember) return;
-  const inviteLink = `https://pulse.overclockd.shop/?invite=${encodeURIComponent(server.inviteCode)}`;
+  const inviteLink = `${hostedOrigin}/?invite=${encodeURIComponent(server.inviteCode)}`;
   const inviteBody = `<label class="invite-search">Search friends<input id="invite-friend-search" type="search" placeholder="Search your friends" autocomplete="off"></label><div class="invite-friend-list">${friends.friends.map(friend => {
     const joined = server.members.some(member => member.id === friend.id);
     return `<div class="invite-friend-row" data-invite-name="${esc(`${displayName(friend)} ${friend.username}`.toLowerCase())}">${avatarWithPresence(friend, 'tiny')}<span><strong>${esc(displayName(friend))}</strong><small>${esc(friend.customStatus || presenceLabel(friend.presence))}</small></span><button type="button" data-invite-friend="${esc(friend.id)}" ${joined ? 'disabled' : ''}>${joined ? 'Joined' : 'Invite'}</button></div>`;
@@ -683,8 +707,8 @@ async function sendAttachment(file: File, target: User | GroupChat, onProgress?:
   setAttachmentStatus(`Sent ${file.name}`);
 }
 
-async function loadAttachment(id: string, target: User | GroupChat, onProgress?: (percent: number) => void) {
-  const message = messages.find(item => item.text.startsWith(attachmentV2Prefix) && item.text.includes(`"id":"${id}"`));
+async function loadAttachment(id: string, target: User | GroupChat, onProgress?: (percent: number) => void, messageText?: string) {
+  const message = messageText ? { text: messageText } : messages.find(item => item.text.startsWith(attachmentV2Prefix) && item.text.includes(`"id":"${id}"`));
   if (!message) throw new Error('Attachment details are missing from this chat.');
   const meta = JSON.parse(message.text.slice(attachmentV2Prefix.length)) as { name: string; type: string; size: number; chunkCount?: number; ivPrefix?: string; chunkHashes?: string[]; groupKey?: string; groupId?: string; clipKey?: string };
   if ('members' in target && !meta.clipKey && (!meta.groupKey || meta.groupId !== target.id)) throw new Error('Group attachment encryption details are invalid.');
@@ -692,7 +716,10 @@ async function loadAttachment(id: string, target: User | GroupChat, onProgress?:
   if (cached) return { url: cached, name: meta.name };
   const pending = pendingAttachmentLoads.get(id);
   if (pending) return pending;
-  const task = (async () => {
+  const ownId = me!.id;
+  const task = attachmentTransfers.run(async () => {
+    if (me?.id !== ownId) throw new Error('Sign in again to download this attachment.');
+    if (attachmentDownloads.get(id)?.state === 'queued') updateDownload(id, { state: 'downloading', percent: 0 });
     const progress = (percent: number) => {
       if (attachmentDownloads.get(id)?.state === 'downloading') updateDownload(id, { state: 'downloading', percent });
       onProgress?.(percent);
@@ -733,13 +760,35 @@ async function loadAttachment(id: string, target: User | GroupChat, onProgress?:
     const url = URL.createObjectURL(blob);
     attachmentUrlCache.set(id, url);
     return { url, name: meta.name };
-  })();
+  });
   pendingAttachmentLoads.set(id, task);
   try { return await task; }
   finally { if (pendingAttachmentLoads.get(id) === task) pendingAttachmentLoads.delete(id); }
 }
-function downloadLocalFile(url: string, name: string) {
-  const link = document.createElement('a'); link.href = url; link.download = name; link.style.display = 'none'; document.body.append(link); link.click(); link.remove();
+async function downloadAttachment(id: string, target: User | GroupChat) {
+  if (downloadActive(attachmentDownloads.get(id))) return;
+  const messageText = messages.find(item => item.text.startsWith(attachmentV2Prefix) && item.text.includes(`"id":"${id}"`))?.text;
+  if (!messageText) { showError(new Error('Attachment details are missing. Reopen the chat and retry.')); return; }
+  const owner = me?.id;
+  updateDownload(id, { state: 'queued', percent: 0 });
+  try {
+    await downloadQueue.run(async () => {
+      if (!owner || me?.id !== owner) throw new Error('Sign in again to download this attachment.');
+      const file = await loadAttachment(id, target, undefined, messageText);
+      if (runningInTauri) {
+        updateDownload(id, { state: 'saving', percent: 0 });
+        const saved = await saveQueue.run(async () => {
+          if (me?.id !== owner) throw new Error('Sign in again to save this download.');
+          return saveDesktopDownload(file.url, file.name, percent => updateDownload(id, { state: 'saving', percent }));
+        });
+        updateDownload(id, { state: saved ? 'complete' : 'cancelled', percent: saved ? 100 : 0 });
+      } else updateDownload(id, { state: 'ready', percent: 100 });
+      if ((activeFriend || activeGroup)?.id === target.id) render();
+    });
+  } catch (error) {
+    updateDownload(id, { state: 'error', percent: 0, error: error instanceof Error ? error.message : String(error) || 'Download failed. Try again.' });
+    showError(error);
+  }
 }
 async function prepareVideoPreview(id: string, target: User | GroupChat) {
   if (pendingAttachmentLoads.has(id)) return pendingAttachmentLoads.get(id);
@@ -803,6 +852,7 @@ function render() {
   previewObserver?.disconnect();
   previewObserver = undefined;
   if (!me) { renderAuth(); return; }
+  if (sendingBrowserKey) { showBrowserKeyMove(app, me.id); return; }
   if (umbraConnection) {
     showUmbraApproval(app, umbraConnection, me, cryptoReady, api, () => {
       umbraConnection = undefined;
@@ -1095,32 +1145,20 @@ function render() {
   });
   app.querySelectorAll<HTMLButtonElement>('[data-attachment-load]').forEach(button => button.addEventListener('click', async () => {
     const id = button.dataset.attachmentLoad; const target = conversation; if (!id || !target || attachmentUrlCache.has(id)) return;
-    const download = button.textContent?.startsWith('Download file');
-    if (download) updateDownload(id, { state: 'downloading', percent: 0 });
-    button.disabled = true; button.textContent = 'Loading preview…';
-    try {
-      const file = await prepareVideoPreview(id, target);
-      if (download && file) { downloadLocalFile(file.url, file.name); updateDownload(id, { state: 'complete', percent: 100 }); render(); }
-    } catch (error) {
-      if (download) updateDownload(id, { state: 'error', percent: 0, error: error instanceof Error ? error.message : 'Download failed. Try again.' });
-      button.disabled = false; button.textContent = 'Retry'; button.title = error instanceof Error ? error.message : 'Attachment download failed'; showError(error);
-    }
+    if (button.textContent?.startsWith('Download file')) { void downloadAttachment(id, target); return; }
+    button.disabled = true;
+    try { await prepareVideoPreview(id, target); }
+    catch (error) { showError(error); }
+    finally { button.disabled = false; }
   }));
-  app.querySelectorAll<HTMLButtonElement>('[data-attachment-download]').forEach(button => button.addEventListener('click', async event => {
+  app.querySelectorAll<HTMLElement>('[data-attachment-download]').forEach(button => button.addEventListener('click', event => {
     event.preventDefault();
-    const id = button.dataset.attachmentDownload; const target = conversation; if (!id || !target) return;
-    if (attachmentDownloads.get(id)?.state === 'downloading') return;
-    button.disabled = true; if (button.tagName === 'BUTTON' && !button.classList.contains('attachment-icon-download')) button.textContent = 'Preparing download…';
-    updateDownload(id, { state: 'downloading', percent: previewTransfers.get(id)?.percent || 0 });
-    try {
-      const file = await loadAttachment(id, target, percent => { if (button.tagName === 'BUTTON' && !button.classList.contains('attachment-icon-download')) button.textContent = `Downloading · ${percent}%`; });
-      downloadLocalFile(file.url, file.name);
-      updateDownload(id, { state: 'complete', percent: 100 });
-      render();
-    } catch (error) {
-      updateDownload(id, { state: 'error', percent: 0, error: error instanceof Error ? error.message : 'Download failed. Try again.' });
-      showError(error);
-    } finally { button.disabled = false; if (button.tagName === 'BUTTON' && !button.classList.contains('attachment-icon-download')) button.textContent = 'Download'; }
+    const id = button.dataset.attachmentDownload;
+    if (id && conversation) void downloadAttachment(id, conversation);
+  }));
+  app.querySelectorAll<HTMLElement>('[data-browser-save]').forEach(link => link.addEventListener('click', () => {
+    const id = link.dataset.browserSave;
+    if (id) updateDownload(id, { state: 'requested', percent: 100 });
   }));
   app.querySelectorAll<HTMLButtonElement>('[data-video-play]').forEach(button => button.addEventListener('click', async () => {
     const video = button.closest('.video-player-shell')?.querySelector<HTMLVideoElement>('video');
@@ -1249,6 +1287,9 @@ function render() {
     const oldVideo = retained.querySelector<HTMLVideoElement>('video');
     const newVideo = replacement?.querySelector<HTMLVideoElement>('video');
     if (!replacement || !oldVideo || oldVideo.src !== newVideo?.src) continue;
+    const nextDownload = replacement.querySelector('[data-attachment-download], [data-browser-save]');
+    const oldDownload = retained.querySelector('[data-attachment-download], [data-browser-save]');
+    if (nextDownload && oldDownload) oldDownload.replaceWith(nextDownload);
     replacement.replaceWith(retained);
     if (videoPlayback.get(id)?.paused === false) void oldVideo.play().catch(error => reportInlineVideoError(oldVideo, error));
   }
@@ -1570,6 +1611,13 @@ function renderSettings() {
 }
 
 async function start() {
+  if (receiveBrowserKey(app)) return;
+  if (!configuredApi && runningInTauri) {
+    hostedOrigin = await preferredHostedOrigin();
+    apiBase = hostedOrigin;
+  } else if (window.location.origin === UMBRA_ORIGIN) hostedOrigin = UMBRA_ORIGIN;
+  else if (window.location.origin === PREVIOUS_UMBRA_ORIGIN) void preferredHostedOrigin().then(origin => { hostedOrigin = origin; });
+  if (hostedOrigin === UMBRA_ORIGIN || apiBase === UMBRA_ORIGIN) void hostedVoiceUrl().then(url => { hostedSignal = url; });
   window.setTimeout(() => { void checkDesktopUpdates(); }, 8000);
   navigator.mediaDevices?.addEventListener('devicechange', () => { if (settingsOpen && settingsTab === 'calls') void refreshAudioDevices(); });
   const markUserActive = () => { lastUserActivity = Date.now(); };

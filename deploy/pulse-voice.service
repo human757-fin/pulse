@@ -1,5 +1,5 @@
 [Unit]
-Description=Pulse voice signaling service
+Description=Umbra voice signaling service
 After=network-online.target
 Wants=network-online.target
 
